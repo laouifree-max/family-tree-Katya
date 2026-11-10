@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow, noarchive">
+<meta name="referrer" content="strict-origin">
+<meta name="color-scheme" content="light">
+<title>Семейный атлас</title>
+<!-- family-atlas loader v5.5.7: atlas.bin = "GATLAS\x01\x00" | IV 16 | AES-256-CTR | HMAC-SHA-256 32; ключ — в ссылке после #k= -->
+<style>
+:root{--paper:#F3EDE0;--sheet:#FBF8F1;--ink:#2A2118;--ink-2:#54473A;--rule:#CFC2A3;--accent:#9E3420}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--paper);color:var(--ink)}
+body{display:flex;align-items:center;justify-content:center;min-height:100vh;min-height:100svh;
+  padding:24px max(16px,env(safe-area-inset-right)) 24px max(16px,env(safe-area-inset-left));
+  font:17px/1.55 Georgia,"Times New Roman",serif}
+.box{width:100%;max-width:460px;background:var(--sheet);border:1px solid var(--rule);
+  box-shadow:0 0 0 5px var(--sheet),0 0 0 6px var(--rule);padding:34px 28px 30px;text-align:center}
+h1{font-weight:500;font-size:28px;line-height:1.2;margin:0 0 14px;letter-spacing:.01em}
+.orn{color:var(--accent);font-size:14px;letter-spacing:.4em;margin:0 0 14px}
+p{margin:0;color:var(--ink-2)}
+.bar{height:3px;background:var(--rule);margin:24px 0 0;overflow:hidden}
+.bar i{display:block;height:100%;width:0;background:var(--accent);transition:width .25s}
+.bar.ind i{width:30%;animation:ind 1.3s ease-in-out infinite}
+@keyframes ind{0%{transform:translateX(-110%)}100%{transform:translateX(340%)}}
+.err .bar{display:none}
+.err p{color:var(--ink)}
+@media (prefers-reduced-motion:reduce){.bar.ind i{animation:none;width:100%;opacity:.45}.bar i{transition:none}}
+</style>
+</head>
+<body>
+<main class="box" id="box">
+<div class="orn" aria-hidden="true">◆ ◆ ◆</div>
+<h1>Семейный атлас</h1>
+<p id="msg" role="status" aria-live="polite">Открываю атлас…</p>
+<div class="bar ind" id="bar"><i></i></div>
+<noscript><p>Для атласа нужен JavaScript.</p></noscript>
+</main>
+<script>
+(function () {
+'use strict';
+var MAGIC = [71, 65, 84, 76, 65, 83, 1, 0]; /* "GATLAS\x01\x00" */
+var DB = 'family-atlas', STORE = 'keys';
+var box = document.getElementById('box'), msg = document.getElementById('msg'), bar = document.getElementById('bar');
+
+function say(t, isErr) { msg.textContent = t; if (isErr) box.className = 'box err'; }
+function fail(code) { var e = new Error(code); e.code = code; return e; }
+/* место ключа: путь сайта (у разных Pages-проектов одного адреса ЛОГИН.github.io — разные ключи) */
+function slot() { return location.pathname.replace(/index\.html$/, ''); }
+function dropHash() { try { history.replaceState(null, '', location.pathname + location.search); } catch (e) { /* без замены адреса */ } }
+
+/* IndexedDB: пара неизвлекаемых ключей CryptoKey; ошибки хранилища (частный режим) — без запоминания */
+function idb(mode, fn) {
+  return new Promise(function (res) {
+    var rq;
+    try { rq = window.indexedDB && indexedDB.open(DB, 1); } catch (e) { rq = null; }
+    if (!rq) { res(null); return; }
+    rq.onupgradeneeded = function () { rq.result.createObjectStore(STORE); };
+    rq.onerror = function () { res(null); };
+    rq.onsuccess = function () {
+      var db = rq.result, tx, r;
+      try { tx = db.transaction(STORE, mode); r = fn(tx.objectStore(STORE)); } catch (e) { db.close(); res(null); return; }
+      tx.oncomplete = function () { db.close(); res(r ? r.result : null); };
+      tx.onerror = tx.onabort = function () { db.close(); res(null); };
+    };
+  });
+}
+function loadKeys() { return idb('readonly', function (s) { return s.get(slot()); }); }
+function saveKeys(k) { return idb('readwrite', function (s) { return s.put(k, slot()); }); }
+function forgetKeys() { tabKey(null); return idb('readwrite', function (s) { return s.delete(slot()); }); }
+/* запасное место ключа — до закрытия вкладки, когда IndexedDB недоступна (частный режим): переходы по атласу меняют адрес */
+function tabKey(v) {
+  try {
+    var k = DB + ':' + slot();
+    if (v === undefined) return sessionStorage.getItem(k);
+    if (v === null) sessionStorage.removeItem(k); else sessionStorage.setItem(k, v);
+    return true;
+  } catch (e) { return null; }
+}
+
+function rawKey(s) {
+  try {
+    var b = atob(s.replace(/-/g, '+').replace(/_/g, '/') + '='), a = new Uint8Array(b.length);
+    for (var i = 0; i < b.length; i++) a[i] = b.charCodeAt(i);
+    return a.length === 32 ? a : null;
+  } catch (e) { return null; }
+}
+async function derive(raw) {
+  var te = new TextEncoder(), cs = crypto.subtle;
+  var base = await cs.importKey('raw', raw, {name: 'HMAC', hash: 'SHA-256'}, false, ['sign']);
+  var e = await cs.sign('HMAC', base, te.encode('atlas-web/1 enc'));
+  var m = await cs.sign('HMAC', base, te.encode('atlas-web/1 mac'));
+  return {enc: await cs.importKey('raw', e, {name: 'AES-CTR'}, false, ['decrypt']),
+          mac: await cs.importKey('raw', m, {name: 'HMAC', hash: 'SHA-256'}, false, ['verify'])};
+}
+async function fetchBin() {
+  var r;
+  try { r = await fetch('atlas.bin', {cache: 'no-cache', credentials: 'omit'}); } catch (e) { throw fail('net'); }
+  if (r.status === 404) throw fail('404');
+  if (!r.ok) throw fail('net');
+  var total = +(r.headers.get('Content-Length') || 0);
+  if (!r.body || !r.body.getReader || !total) return new Uint8Array(await r.arrayBuffer());
+  bar.className = 'bar';
+  var rd = r.body.getReader(), parts = [], got = 0, x;
+  for (;;) {
+    try { x = await rd.read(); } catch (e) { throw fail('net'); }
+    if (x.done) break;
+    parts.push(x.value); got += x.value.length;
+    bar.firstChild.style.width = Math.min(100, got * 100 / total).toFixed(1) + '%';
+  }
+  var out = new Uint8Array(got), o = 0;
+  parts.forEach(function (p) { out.set(p, o); o += p.length; });
+  return out;
+}
+async function decrypt(keys, bin) {
+  if (bin.length < 8 + 16 + 32 || MAGIC.some(function (v, i) { return bin[i] !== v; })) throw fail('format');
+  var n = bin.length - 32;
+  if (!(await crypto.subtle.verify('HMAC', keys.mac, bin.slice(n), bin.slice(0, n)))) throw fail('tag');
+  var pt = await crypto.subtle.decrypt({name: 'AES-CTR', counter: bin.slice(8, 24), length: 64}, keys.enc, bin.slice(24, n));
+  var html;
+  try { html = new TextDecoder('utf-8', {fatal: true}).decode(pt); } catch (e) { throw fail('format'); }
+  if (html.indexOf('<!DOCTYPE html>') !== 0) throw fail('format');
+  return html;
+}
+
+async function main() {
+  if (!window.crypto || !crypto.subtle || !window.fetch || !window.TextDecoder || !window.Promise) {
+    say('Этот браузер не умеет открывать зашифрованный атлас. Откройте ссылку в свежей версии Chrome, Firefox, Safari, Edge или Яндекс Браузера (адрес сайта должен начинаться с https://).', true);
+    return;
+  }
+  var hash = location.hash;
+  if (hash === '#forget') {
+    await forgetKeys();
+    dropHash();
+    say('Ключ атласа на этом устройстве забыт. Чтобы открыть атлас снова, нужна ссылка.', true);
+    return;
+  }
+  var m = /^#k=([A-Za-z0-9_-]{43})$/.exec(hash), raw = m && rawKey(m[1]);
+  var keys = raw ? await derive(raw) : await loadKeys(), fromLink = !!raw;
+  if (!keys) { var tk = tabKey(), tr = tk && rawKey(tk); if (tr) keys = await derive(tr); }
+  if (!keys || !keys.enc || !keys.mac) {
+    say('Откройте атлас по ссылке, которую вам прислали: в ней после знака # есть ключ. Без неё атлас не открыть.', true);
+    return;
+  }
+  var bin = await fetchBin();
+  bar.className = 'bar ind';
+  say('Расшифровываю…');
+  var html;
+  try {
+    html = await decrypt(keys, bin);
+  } catch (e) {
+    if (e && e.code === 'tag') {
+      /* сохранённый ключ не стираем: тот же отказ бывает и у повреждённого atlas.bin; новая ссылка ключ перезапишет */
+      if (fromLink) say('Ссылка не подходит к этому атласу: возможно, ключ сменили. Попросите новую ссылку.', true);
+      else say('Сохранённый на этом устройстве ключ не подходит к атласу на сайте: ключ сменили или файл атласа повреждён. Откройте атлас по новой ссылке.', true);
+      return;
+    }
+    throw e;
+  }
+  /* ключ убираем из адреса, только если он сохранён на устройстве или хотя бы до закрытия вкладки */
+  if (fromLink) {
+    if ((await saveKeys(keys)) !== null) { tabKey(null); dropHash(); }
+    else if (tabKey(m[1])) dropHash();
+  }
+  /* метка веб-версии: атлас перезагрузит страницу, если к его адресу допишут #k=… или #forget */
+  html = html.replace(/^<!DOCTYPE html>\s*(?:<!--[\s\S]*?-->\s*)*<html\b/, '$& data-atlas-web');
+  document.open();
+  document.write(html);
+  document.close();
+}
+
+main().catch(function (e) {
+  var c = e && e.code;
+  say(c === '404' ? 'Атлас ещё не выложен на сайт (файла atlas.bin нет). Попробуйте позже.' :
+      c === 'net' ? 'Не удалось загрузить атлас: проверьте подключение к интернету и обновите страницу.' :
+      c === 'format' ? 'Файл атласа повреждён или загружен не полностью. Обновите страницу; если не поможет — сообщите тому, кто прислал ссылку.' :
+      'Не удалось открыть атлас (' + ((e && e.name) || 'ошибка') + '). Обновите страницу.', true);
+});
+})();
+</script>
+</body>
+</html>
