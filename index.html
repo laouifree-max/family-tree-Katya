@@ -7,7 +7,7 @@
 <meta name="referrer" content="strict-origin">
 <meta name="color-scheme" content="light">
 <title>Семейный атлас</title>
-<!-- family-atlas loader v5.5.7: atlas.bin = "GATLAS\x01\x00" | IV 16 | AES-256-CTR | HMAC-SHA-256 32; ключ — в ссылке после #k= -->
+<!-- family-atlas loader v5.7.5: atlas.bin = "GATLAS\x01\x00" | IV 16 | AES-256-CTR | HMAC-SHA-256 32; ключ — в ссылке после #k= -->
 <style>
 :root{--paper:#F3EDE0;--sheet:#FBF8F1;--ink:#2A2118;--ink-2:#54473A;--rule:#CFC2A3;--accent:#9E3420}
 *{box-sizing:border-box}
@@ -94,32 +94,59 @@ async function derive(raw) {
   return {enc: await cs.importKey('raw', e, {name: 'AES-CTR'}, false, ['decrypt']),
           mac: await cs.importKey('raw', m, {name: 'HMAC', hash: 'SHA-256'}, false, ['verify'])};
 }
-async function fetchBin() {
+/* v5.7.5: атлас больше 95 МБ лежит на сайте несколькими файлами (GitHub не принимает файл больше 100 МБ): тогда atlas.bin —
+   указатель из 52 байт («GATLAS\x02\x00», число частей, полная длина, метка сборки — последние 32 байта атласа), а сам атлас —
+   atlas.1.bin, atlas.2.bin … по порядку; метка отличает части другой сборки (сайт обновляется) от неверного ключа */
+var MAGIC2 = [71, 65, 84, 76, 65, 83, 2, 0];
+async function fetchFile(name, known, base) {
   var r;
-  try { r = await fetch('atlas.bin', {cache: 'no-cache', credentials: 'omit'}); } catch (e) { throw fail('net'); }
-  if (r.status === 404) throw fail('404');
+  try { r = await fetch(name, {cache: 'no-cache', credentials: 'omit'}); } catch (e) { throw fail('net'); }
+  if (r.status === 404) throw fail(name === 'atlas.bin' ? '404' : 'stale');
   if (!r.ok) throw fail('net');
-  var total = +(r.headers.get('Content-Length') || 0);
-  if (!r.body || !r.body.getReader || !total) return new Uint8Array(await r.arrayBuffer());
+  var total = known || +(r.headers.get('Content-Length') || 0);
+  if (!r.body || !r.body.getReader || !total) {
+    try { return new Uint8Array(await r.arrayBuffer()); } catch (e) { throw fail('net'); }
+  }
   bar.className = 'bar';
   var rd = r.body.getReader(), parts = [], got = 0, x;
   for (;;) {
     try { x = await rd.read(); } catch (e) { throw fail('net'); }
     if (x.done) break;
     parts.push(x.value); got += x.value.length;
-    bar.firstChild.style.width = Math.min(100, got * 100 / total).toFixed(1) + '%';
+    bar.firstChild.style.width = Math.min(100, ((base || 0) + got) * 100 / total).toFixed(1) + '%';
   }
   var out = new Uint8Array(got), o = 0;
   parts.forEach(function (p) { out.set(p, o); o += p.length; });
   return out;
 }
+async function fetchBin() {
+  var first = await fetchFile('atlas.bin', 0, 0);
+  if (first.length !== 52 || MAGIC2.some(function (v, i) { return first[i] !== v; })) return first;
+  var n = ((first[8] << 24) | (first[9] << 16) | (first[10] << 8) | first[11]) >>> 0, len = 0, i;
+  for (i = 12; i < 20; i++) len = len * 256 + first[i];
+  if (n < 2 || n > 64 || len < 8 + 16 + 32 || len > 536870912) throw fail(len > 536870912 ? 'big' : 'format');
+  var ver = '';
+  for (i = 20; i < 28; i++) ver += (first[i] < 16 ? '0' : '') + first[i].toString(16);
+  var out, o = 0;
+  try { out = new Uint8Array(len); } catch (e) { throw fail('big'); }
+  for (i = 1; i <= n; i++) {
+    var part = await fetchFile('atlas.' + i + '.bin?v=' + ver, len, o);
+    if (!part.length || o + part.length > len) throw fail('stale');
+    out.set(part, o); o += part.length;
+  }
+  if (o !== len) throw fail('stale');
+  for (i = 0; i < 32; i++) if (out[len - 32 + i] !== first[20 + i]) throw fail('stale');
+  out.multi = true;   /* атлас из частей: отказ проверки целостности может значить и части разных сборок */
+  return out;
+}
 async function decrypt(keys, bin) {
   if (bin.length < 8 + 16 + 32 || MAGIC.some(function (v, i) { return bin[i] !== v; })) throw fail('format');
   var n = bin.length - 32;
-  if (!(await crypto.subtle.verify('HMAC', keys.mac, bin.slice(n), bin.slice(0, n)))) throw fail('tag');
-  var pt = await crypto.subtle.decrypt({name: 'AES-CTR', counter: bin.slice(8, 24), length: 64}, keys.enc, bin.slice(24, n));
+  if (!(await crypto.subtle.verify('HMAC', keys.mac, bin.subarray(n), bin.subarray(0, n)))) throw fail('tag');
+  var pt = await crypto.subtle.decrypt({name: 'AES-CTR', counter: bin.slice(8, 24), length: 64}, keys.enc, bin.subarray(24, n));
   var html;
-  try { html = new TextDecoder('utf-8', {fatal: true}).decode(pt); } catch (e) { throw fail('format'); }
+  /* строка длиннее предела браузера (в Chrome и Edge — около 512 МБ) даёт RangeError: это не повреждение файла */
+  try { html = new TextDecoder('utf-8', {fatal: true}).decode(pt); } catch (e) { throw fail(e instanceof RangeError ? 'big' : 'format'); }
   if (html.indexOf('<!DOCTYPE html>') !== 0) throw fail('format');
   return html;
 }
@@ -150,6 +177,10 @@ async function main() {
   try {
     html = await decrypt(keys, bin);
   } catch (e) {
+    if (e && e.code === 'tag' && bin.multi) {
+      say('Атлас на сайте обновляется (его части от разных сборок) или ' + (fromLink ? 'ссылка к нему не подходит' : 'сохранённый на этом устройстве ключ к нему не подходит') + '. Подождите несколько минут и обновите страницу; если не поможет — попросите новую ссылку.', true);
+      return;
+    }
     if (e && e.code === 'tag') {
       /* сохранённый ключ не стираем: тот же отказ бывает и у повреждённого atlas.bin; новая ссылка ключ перезапишет */
       if (fromLink) say('Ссылка не подходит к этому атласу: возможно, ключ сменили. Попросите новую ссылку.', true);
@@ -174,6 +205,8 @@ main().catch(function (e) {
   var c = e && e.code;
   say(c === '404' ? 'Атлас ещё не выложен на сайт (файла atlas.bin нет). Попробуйте позже.' :
       c === 'net' ? 'Не удалось загрузить атлас: проверьте подключение к интернету и обновите страницу.' :
+      c === 'big' ? 'Атлас слишком велик для этого браузера или устройства. Откройте ссылку на компьютере или сообщите тому, кто прислал ссылку.' :
+      c === 'stale' ? 'Атлас на сайте обновляется или загружен не полностью. Подождите несколько минут и обновите страницу; если не поможет — сообщите тому, кто прислал ссылку.' :
       c === 'format' ? 'Файл атласа повреждён или загружен не полностью. Обновите страницу; если не поможет — сообщите тому, кто прислал ссылку.' :
       'Не удалось открыть атлас (' + ((e && e.name) || 'ошибка') + '). Обновите страницу.', true);
 });
